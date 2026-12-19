@@ -1,0 +1,182 @@
+{
+ "aes_att_encryption": [
+  {
+   "key": "410e68cc10f12da45d1de7ac0ada2f96",
+   "data": "0d7c4a699a3b66a8f1d46f72ea2b7301",
+   "out": "27a9e68e7f1fc7f63b96e5156770a606"
+  },
+  {
+   "key": "1d8827703bbfdaa543fc96a0d1358f56",
+   "data": "6fa438d99979314b3be0ca596c631b11",
+   "out": "9a57fc1925d4ef56f0d27ee917ab776c"
+  },
+  {
+   "key": "c755419e3131583eaf10bb4e65ae73af",
+   "data": "5fffa8b36fd81c4ce67bf98f18c117d2",
+   "out": "32b5b335a4f5aea6e61378dc0ecbcd8d"
+  },
+  {
+   "key": "ffdca04f0b0f33c1441187930d658c6c",
+   "data": "57871a3130a3ebb58a47cd1015abd596",
+   "out": "5377fc20abd89d2446fa61807e3c263a"
+  },
+  {
+   "key": "bd8ee0f2ce726bdcd895cbea8f192b9c",
+   "data": "cfbbe60f4860f0473c8923907b60d5e5",
+   "out": "e75ce7ea5135d94ca652aa9e31cfd535"
+  },
+  {
+   "key": "4c54a7dda7a50e3055fd5386379906fc",
+   "data": "d44a67fd4206a1f11fc20b373a34538e",
+   "out": "d0bacadb98527fa0e45cd5234eb62ea7"
+  },
+  {
+   "key": "1c937fc0665301b03921ce939dc91c33",
+   "data": "14261a1415cb4a34bba84c11ca2b6e78",
+   "out": "0f940a5809ca1e05abc843d2f86e3c95"
+  },
+  {
+   "key": "268bb2abf0c6b3dfed7d15e9f62ad592",
+   "data": "e5dead32f5edc7e3d08611a7e2c42a8b",
+   "out": "5b187f48b8b622d17d1d982b787d53d4"
+  }
+ ],
+ "encrypt_packet": [
+  {
+   "key": "b7175019bae3831a5815a5f046e0023c",
+   "iv": "8f5bc1655d06494e",
+   "plain": "145d6d290f929950d9b0e1603c",
+   "mic": "c3ae",
+   "cipher": "27c395eeab0d5a61524026fbbe"
+  },
+  {
+   "key": "bdddf0ec576742f10dcc3d05de1f5ba4",
+   "iv": "5e2df50b646d2964",
+   "plain": "5c8c3275c6c6432d79362b86dad164",
+   "mic": "b4f4",
+   "cipher": "570e3a5a30ccf7a368d4ee9090bf52"
+  },
+  {
+   "key": "71ae161944e1d9deb33eef2fb6cbe096",
+   "iv": "069ce6a6be8b7239",
+   "plain": "0f8ae5cb6b20e0613d05a6dcf2ed4b",
+   "mic": "07cf",
+   "cipher": "4d7479d8bae00d46cfa87649c595f1"
+  },
+  {
+   "key": "4684a0e6d00810c7b6f2f47eaeb25e27",
+   "iv": "49d89b49c8c31421",
+   "plain": "989cd7740f9cddb0acc548f64c182ac5",
+   "mic": "556f",
+   "cipher": "4e8f6af982852c8c5e9f34394cac7bef"
+  },
+  {
+   "key": "17ee0173c2311e42997c02b573cd002e",
+   "iv": "eb224a8693d63d1d",
+   "plain": "d8a6e1405241f78028bf5493722a60b9fa820e87",
+   "mic": "2dd4",
+   "cipher": "432dece3052780a0193f90dea6a09d86547e0e7d"
+  },
+  {
+   "key": "6efc36bed8695da183e4865b278a6c65",
+   "iv": "0a6caafd33bc3031",
+   "plain": "1176959dde8b10bad85296531d4741904b199c0a471e9a75f92c8dd777b06e381b",
+   "mic": "cb59",
+   "cipher": "7fc8bd479c0d6608e69de16e7db4d769264a6c803698ec181f2a8e0404d5e5c290"
+  }
+ ],
+ "command": [
+  {
+   "session_key": "4ebfa4720abd4510b8e92c76c1ef1513",
+   "mac": "5B:35:06:07:44:C8",
+   "seq": 11244324,
+   "dst": 254,
+   "opcode": 234,
+   "params": "",
+   "packet": "2493abbd270cc91f7fd266755b86e0ba62d2f129"
+  },
+  {
+   "session_key": "ac9f3d80de50671a4f12ea261ab6bd22",
+   "mac": "7C:7F:17:3A:EF:C3",
+   "seq": 7015442,
+   "dst": 65535,
+   "opcode": 234,
+   "params": "1f3743",
+   "packet": "120c6b045f1475d4e168c5bac187891fdb6cadf0"
+  },
+  {
+   "session_key": "c5c4995e00976149ce1fa0f02126bd9c",
+   "mac": "E9:BE:91:D2:B8:B6",
+   "seq": 13135365,
+   "dst": 32769,
+   "opcode": 234,
+   "params": "",
+   "packet": "056ec8457da7cf458fd1724debaa1a6b17aee085"
+  },
+  {
+   "session_key": "4317d77615626776d42589fa760bd3b8",
+   "mac": "EF:72:BB:68:EA:33",
+   "seq": 7147719,
+   "dst": 65535,
+   "opcode": 239,
+   "params": "433111d08b2f76",
+   "packet": "c7106d19795b1ad8188f88c7728b81a245f49733"
+  },
+  {
+   "session_key": "aeb12606a364de465b62212f0b8684b0",
+   "mac": "32:40:A3:4B:55:37",
+   "seq": 2229459,
+   "dst": 32769,
+   "opcode": 215,
+   "params": "8e7741fe6e29ed",
+   "packet": "d304227395995edd2259bf74e6b636c7ff19ae0c"
+  },
+  {
+   "session_key": "313dcf0fa74f53c50f0a67ed88fe170b",
+   "mac": "F8:F8:1B:0D:17:67",
+   "seq": 2090331,
+   "dst": 65535,
+   "opcode": 243,
+   "params": "4eac42c6",
+   "packet": "5be51ffb8025a0c3c0bac4943a565147ab04a837"
+  }
+ ],
+ "notification": [
+  {
+   "session_key": "614bb8e82d902346292af58ad5606895",
+   "mac": "B3:51:E6:8C:C6:07",
+   "packet": "ac3108c9069ec536fe0461b9ac893a47ac9c9908",
+   "plain": "ac3108c9069ec54f1102da9775e3ebbfef064f1e"
+  },
+  {
+   "session_key": "fb0a938f316b750eccf027b006754a88",
+   "mac": "3B:40:1A:1A:57:B3",
+   "packet": "09103ab289ee3d5f46a434fcc0517442a5148213",
+   "plain": "09103ab289ee3d91110280267832a042655f0b9c"
+  },
+  {
+   "session_key": "8983a621f35e1d229f9e1936561643e9",
+   "mac": "00:BB:00:5B:CE:11",
+   "packet": "69c2ebbc3c28baa5887e184c1ce709adf24878a7",
+   "plain": "69c2ebbc3c28ba70110269f0c1b7ab577b6ebcf7"
+  },
+  {
+   "session_key": "6871bfff39de323284dc604936dc60d4",
+   "mac": "8B:0D:58:C3:88:1D",
+   "packet": "3bcbb1e3782d89f1b211caf9d8aa690cb92cce25",
+   "plain": "3bcbb1e3782d89d711025e05ed923b2f6b1c8266"
+  },
+  {
+   "session_key": "bb153b5993d1b539ad82cc49325c44d5",
+   "mac": "AB:59:7A:4E:40:0F",
+   "packet": "ee222baee22d6b5c3a7d1b40a692d90302a55cfc",
+   "plain": "ee222baee22d6bef1102ba14063d2cae20353442"
+  },
+  {
+   "session_key": "831bfdb389e05f71b832abb735a293c4",
+   "mac": "2D:9E:9B:96:71:1A",
+   "packet": "8809399616ab7ea40ffd8401b81d3cbcc53089d9",
+   "plain": "8809399616ab7ef71102cdc562d57ddec90d26f4"
+  }
+ ]
+}

@@ -1,0 +1,560 @@
+"""Connection to an iLUX Mesh network.
+
+You connect to one lamp over Bluetooth and log in with the mesh name and password; that lamp
+then relays commands to, and status from, every other lamp in the mesh.
+
+.. code-block:: python
+
+    async with IluxMesh(ble_device, "191430") as mesh:   # password derived from the name
+        await mesh.wait_for_lights()
+        await mesh.turn_on(brightness=128)                # every lamp
+        await mesh.set_rgb(255, 80, 0, address=0x81)       # one lamp
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import re
+from collections.abc import Awaitable, Callable, Iterable
+from datetime import datetime
+from typing import Any, Protocol, TypeVar
+
+from bleak.backends.device import BLEDevice
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+
+from . import protocol as p
+from .color import hs_bytes_to_rgb, hs_to_bytes, rgb_to_hs_bytes
+from .const import (
+    ADDRESS_BROADCAST,
+    CHAR_COMMAND_UUID,
+    CHAR_NOTIFY_UUID,
+    CHAR_PAIR_UUID,
+    EFFECT_SWITCH_TIME_MAX,
+    EFFECT_SWITCH_TIME_MIN,
+    Effect,
+)
+from .credentials import derive_password
+from .crypto import (
+    SequenceCounter,
+    build_command,
+    check_pair_response,
+    decrypt_notification,
+    encrypt_command,
+    mac_to_bytes,
+    make_pair_request,
+    new_login_random,
+    pad_credential,
+)
+from .discovery import IluxAdvertisement
+from .exceptions import InvalidCredentialsError, NotConnectedError, ProtocolError, ResponseTimeoutError
+from .models import DeviceDetails, Light, LightState, MeshTime
+
+_LOGGER = logging.getLogger(__name__)
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$")
+
+DEFAULT_RESPONSE_TIMEOUT = 5.0
+
+EventCallback = Callable[[p.Event], None]
+LightCallback = Callable[[Light], None]
+_T = TypeVar("_T")
+
+
+class _GattClient(Protocol):
+    """The parts of :class:`bleak.BleakClient` that :class:`IluxMesh` uses."""
+
+    @property
+    def is_connected(self) -> bool: ...
+
+    async def write_gatt_char(self, char_specifier: Any, data: Any, response: bool | None = None) -> None: ...
+
+    async def read_gatt_char(self, char_specifier: Any, **kwargs: Any) -> bytearray: ...
+
+    async def start_notify(self, char_specifier: Any, callback: Any, **kwargs: Any) -> None: ...
+
+    async def disconnect(self) -> Any: ...
+
+
+ClientFactory = Callable[[BLEDevice, Callable[[Any], None]], Awaitable[_GattClient]]
+"""``async def factory(ble_device, disconnected_callback) -> client``."""
+
+
+def effect_speed_to_switch_time(speed: float) -> int:
+    """Map the app's effect speed slider (0 = slow, 100 = fast) to a step time."""
+    if not 0 <= speed <= 100:
+        raise ValueError("speed must be 0-100")
+    return int((10.0 - speed / 100.0 * 7.0) ** 4)
+
+
+def switch_time_to_effect_speed(switch_time: int) -> int:
+    """Inverse of :func:`effect_speed_to_switch_time`, clamped to 0-100."""
+    switch_time = min(max(switch_time, EFFECT_SWITCH_TIME_MIN), EFFECT_SWITCH_TIME_MAX)
+    return min(max(round((10.0 - switch_time**0.25) / 7.0 * 100.0), 0), 100)
+
+
+class IluxMesh:
+    """A logged-in connection to an iLUX Mesh network through one lamp."""
+
+    def __init__(
+        self,
+        ble_device: BLEDevice,
+        mesh_name: str,
+        mesh_password: str | None = None,
+        *,
+        mac: str | None = None,
+        advertisement: IluxAdvertisement | None = None,
+        client_factory: ClientFactory | None = None,
+    ) -> None:
+        """Create a connection object; nothing happens until :meth:`connect`.
+
+        ``mesh_password`` may be omitted for the default mesh and app-generated mesh names.
+        ``mac`` is the lamp's MAC address. It is needed for encryption and is taken from
+        ``ble_device.address`` when that is a MAC (Linux, Windows, ESPHome proxies). On macOS,
+        where addresses are UUIDs, pass ``mac`` or an ``advertisement``.
+        ``client_factory`` replaces the Bluetooth connection, for tests and simulators.
+        """
+        password = mesh_password if mesh_password is not None else derive_password(mesh_name)
+        if password is None:
+            raise InvalidCredentialsError(f"no password given and none can be derived for mesh {mesh_name!r}")
+        pad_credential(mesh_name)
+        pad_credential(password)
+        self._ble_device = ble_device
+        self._mesh_name = mesh_name
+        self._mesh_password = password
+        self._mac_bytes = self._resolve_mac(ble_device, mac, advertisement)
+        self._client_factory = client_factory
+        self._client: _GattClient | None = None
+        self._session_key: bytes | None = None
+        self._sequence = SequenceCounter()
+        self._connect_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        self._lights: dict[int, Light] = {}
+        self._event_callbacks: list[EventCallback] = []
+        self._light_callbacks: dict[int | None, list[LightCallback]] = {}
+        self._connection_callbacks: list[Callable[[bool], None]] = []
+        self._waiters: list[tuple[Callable[[p.Event], bool], asyncio.Future[p.Event]]] = []
+        self._collectors: list[tuple[Callable[[p.Event], bool], list[p.Event]]] = []
+
+    @staticmethod
+    def _resolve_mac(ble_device: BLEDevice, mac: str | None, advertisement: IluxAdvertisement | None) -> bytes:
+        if mac is not None:
+            return mac_to_bytes(mac)
+        if _MAC_RE.match(ble_device.address):
+            return mac_to_bytes(ble_device.address)
+        if advertisement is not None and advertisement.mac_bytes:
+            # Telink adverts carry the low MAC bytes least-significant first, which is the
+            # order the nonce uses.
+            return advertisement.mac_bytes.ljust(6, b"\0")
+        raise ValueError(f"{ble_device.address!r} is not a MAC address; pass mac= or advertisement= (needed on macOS)")
+
+    # --- Properties -------------------------------------------------------------------------------
+
+    @property
+    def mesh_name(self) -> str:
+        return self._mesh_name
+
+    @property
+    def address(self) -> str:
+        """Bluetooth address of the lamp we connect through."""
+        return self._ble_device.address
+
+    @property
+    def connected(self) -> bool:
+        return self._client is not None and self._client.is_connected and self._session_key is not None
+
+    @property
+    def lights(self) -> dict[int, Light]:
+        """Every lamp heard from so far, by mesh address."""
+        return dict(self._lights)
+
+    def get_light(self, address: int) -> Light | None:
+        return self._lights.get(address)
+
+    def set_ble_device(self, ble_device: BLEDevice) -> None:
+        """Use a newer :class:`BLEDevice` for the next connection (e.g. from Home Assistant)."""
+        self._ble_device = ble_device
+
+    # --- Callbacks --------------------------------------------------------------------------------
+
+    def register_callback(self, callback: EventCallback) -> Callable[[], None]:
+        """Call ``callback(event)`` for every decoded notification. Returns an unsubscribe function."""
+        self._event_callbacks.append(callback)
+        return lambda: self._event_callbacks.remove(callback)
+
+    def register_light_callback(self, callback: LightCallback, address: int | None = None) -> Callable[[], None]:
+        """Call ``callback(light)`` when a lamp's information changes (all lamps if ``address`` is None)."""
+        self._light_callbacks.setdefault(address, []).append(callback)
+        return lambda: self._light_callbacks[address].remove(callback)
+
+    def register_connection_callback(self, callback: Callable[[bool], None]) -> Callable[[], None]:
+        """Call ``callback(connected)`` when the connection is established or lost."""
+        self._connection_callbacks.append(callback)
+        return lambda: self._connection_callbacks.remove(callback)
+
+    # --- Connection -------------------------------------------------------------------------------
+
+    async def __aenter__(self) -> IluxMesh:
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.disconnect()
+
+    async def connect(self) -> None:
+        """Connect, log in and subscribe to status notifications. Does nothing if connected."""
+        async with self._connect_lock:
+            if self.connected:
+                return
+            client = await self._open_client()
+            try:
+                await self._login(client)
+                await client.start_notify(CHAR_NOTIFY_UUID, self._on_notification)
+                # Ask the connected lamp to start forwarding mesh status (MeshAdapter.onLogin).
+                await client.write_gatt_char(CHAR_NOTIFY_UUID, b"\x01", response=True)
+            except BaseException:
+                self._session_key = None
+                with contextlib.suppress(Exception):
+                    await client.disconnect()
+                raise
+            self._client = client
+            _LOGGER.debug("%s: logged in to mesh %r", self.address, self._mesh_name)
+        self._fire_connection(True)
+
+    async def _open_client(self) -> _GattClient:
+        if self._client_factory is not None:
+            return await self._client_factory(self._ble_device, self._on_disconnected)
+        return await establish_connection(
+            BleakClientWithServiceCache,
+            self._ble_device,
+            f"iLUX {self._mesh_name} ({self._ble_device.address})",
+            disconnected_callback=self._on_disconnected,
+            ble_device_callback=lambda: self._ble_device,
+        )
+
+    async def _login(self, client: _GattClient) -> None:
+        login_random = new_login_random()
+        request = make_pair_request(self._mesh_name, self._mesh_password, login_random)
+        await client.write_gatt_char(CHAR_PAIR_UUID, request, response=True)
+        response = await client.read_gatt_char(CHAR_PAIR_UUID)
+        self._session_key = check_pair_response(self._mesh_name, self._mesh_password, login_random, response)
+
+    async def disconnect(self) -> None:
+        """Close the connection."""
+        async with self._connect_lock:
+            client, self._client = self._client, None
+            self._session_key = None
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    await client.disconnect()
+        if client is not None:
+            self._fire_connection(False)
+
+    def _on_disconnected(self, _client: Any) -> None:
+        was_connected = self._client is not None
+        self._client = None
+        self._session_key = None
+        for _, future in self._waiters:
+            if not future.done():
+                future.set_exception(NotConnectedError("disconnected while waiting for a response"))
+        if was_connected:
+            _LOGGER.debug("%s: disconnected", self.address)
+            self._fire_connection(False)
+
+    def _fire_connection(self, connected: bool) -> None:
+        for callback in list(self._connection_callbacks):
+            try:
+                callback(connected)
+            except Exception:
+                _LOGGER.exception("connection callback failed")
+
+    # --- Sending ----------------------------------------------------------------------------------
+
+    async def send(self, command: p.Command, address: int = ADDRESS_BROADCAST, *, response: bool = True) -> None:
+        """Send ``command`` to ``address`` (a lamp, a group address, or broadcast)."""
+        client, key = self._client, self._session_key
+        if client is None or key is None or not client.is_connected:
+            raise NotConnectedError("not connected; call connect() first")
+        async with self._write_lock:
+            plain = build_command(self._sequence.next(), address, command.opcode, command.params)
+            packet = encrypt_command(key, self._mac_bytes, plain)
+            _LOGGER.debug("%s: send %s -> %s", self.address, plain.hex(), packet.hex())
+            await client.write_gatt_char(CHAR_COMMAND_UUID, packet, response=response)
+
+    async def request(
+        self,
+        command: p.Command,
+        address: int,
+        match: Callable[[p.Event], bool],
+        timeout: float = DEFAULT_RESPONSE_TIMEOUT,
+    ) -> p.Event:
+        """Send ``command`` and wait for the first event for which ``match(event)`` is true."""
+        future: asyncio.Future[p.Event] = asyncio.get_running_loop().create_future()
+        waiter = (match, future)
+        self._waiters.append(waiter)
+        try:
+            await self.send(command, address)
+            return await asyncio.wait_for(future, timeout)
+        except TimeoutError as err:
+            raise ResponseTimeoutError(f"no answer from 0x{address:04X} within {timeout}s") from err
+        finally:
+            self._waiters.remove(waiter)
+
+    async def collect(
+        self,
+        command: p.Command | None,
+        match: Callable[[p.Event], bool],
+        duration: float,
+        address: int = ADDRESS_BROADCAST,
+    ) -> list[p.Event]:
+        """Send ``command`` (if any) and gather matching events for ``duration`` seconds."""
+        bucket: list[p.Event] = []
+        collector = (match, bucket)
+        self._collectors.append(collector)
+        try:
+            if command is not None:
+                await self.send(command, address)
+            await asyncio.sleep(duration)
+        finally:
+            self._collectors.remove(collector)
+        return bucket
+
+    async def _request_typed(self, command: p.Command, address: int, kind: type[_T], timeout: float) -> _T:
+        event = await self.request(
+            command,
+            address,
+            lambda e: isinstance(e, kind) and getattr(e, "address", None) == address,
+            timeout,
+        )
+        assert isinstance(event, kind)
+        return event
+
+    # --- Receiving --------------------------------------------------------------------------------
+
+    def _on_notification(self, _sender: Any, data: bytearray) -> None:
+        key = self._session_key
+        if key is None:
+            return
+        plain = decrypt_notification(key, self._mac_bytes, bytes(data))
+        if plain is None:
+            _LOGGER.debug("%s: dropping notification with bad MIC: %s", self.address, bytes(data).hex())
+            return
+        notification = p.Notification.from_plaintext(plain)
+        if notification is None:
+            _LOGGER.debug("%s: ignoring non-mesh notification: %s", self.address, plain.hex())
+            return
+        _LOGGER.debug("%s: recv %s", self.address, plain.hex())
+        try:
+            events = p.decode_notification(notification)
+        except Exception as err:  # malformed packet from a lamp
+            _LOGGER.debug("%s: could not decode %s: %s", self.address, plain.hex(), err)
+            events = [p.UnknownNotification(notification)]
+        for event in events:
+            self._handle_event(event)
+
+    def handle_event(self, event: p.Event) -> None:
+        """Feed an event in as if it had been received (useful for tests and gateways)."""
+        self._handle_event(event)
+
+    def _handle_event(self, event: p.Event) -> None:
+        changed = self._apply_event(event)
+        for match, future in list(self._waiters):
+            if not future.done() and match(event):
+                future.set_result(event)
+        for match, bucket in self._collectors:
+            if match(event):
+                bucket.append(event)
+        for callback in list(self._event_callbacks):
+            try:
+                callback(event)
+            except Exception:
+                _LOGGER.exception("event callback failed")
+        if changed is not None:
+            listeners = [*self._light_callbacks.get(changed.address, []), *self._light_callbacks.get(None, [])]
+            for listener in listeners:
+                try:
+                    listener(changed)
+                except Exception:
+                    _LOGGER.exception("light callback failed")
+
+    def _light(self, address: int) -> Light:
+        light = self._lights.get(address)
+        if light is None:
+            light = self._lights[address] = Light(address=address, state=LightState(address=address))
+        return light
+
+    def _apply_event(self, event: p.Event) -> Light | None:
+        if isinstance(event, p.StatusReport):
+            light = self._light(event.address)
+            event.apply_to(light.state)
+            return light
+        if isinstance(event, DeviceDetails):
+            light = self._light(event.address)
+            light.details = event
+            return light
+        if isinstance(event, p.NameReport):
+            light = self._light(event.address)
+            light.name = event.name
+            return light
+        if isinstance(event, p.GroupReport):
+            light = self._light(event.address)
+            light.groups = event.groups
+            return light
+        if isinstance(event, p.SceneReport):
+            light = self._light(event.address)
+            light.scenes = event.scenes
+            return light
+        if isinstance(event, p.PowerOnMemoryReport):
+            light = self._light(event.address)
+            light.power_on_memory = event.enabled
+            return light
+        return None
+
+    async def wait_for_lights(self, count: int | None = None, timeout: float = 3.0) -> dict[int, Light]:
+        """Wait for status reports: until ``count`` lamps are known, or for ``timeout`` seconds."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            if count is not None and len(self._lights) >= count:
+                break
+            await asyncio.sleep(0.1)
+        return self.lights
+
+    # --- Light control ----------------------------------------------------------------------------
+
+    async def turn_on(
+        self,
+        address: int = ADDRESS_BROADCAST,
+        *,
+        brightness: int | None = None,
+        rgb: tuple[int, int, int] | None = None,
+        hs: tuple[float, float] | None = None,
+        color_temp: int | None = None,
+    ) -> None:
+        """Turn on, optionally setting brightness (0-255) and one of ``rgb``, ``hs`` or ``color_temp``.
+
+        ``hs`` is hue in degrees and saturation in percent; ``color_temp`` is 0-100.
+        """
+        if sum(x is not None for x in (rgb, hs, color_temp)) > 1:
+            raise ValueError("give at most one of rgb, hs and color_temp")
+        if rgb is not None or hs is not None:
+            if rgb is not None:
+                hue, sat = rgb_to_hs_bytes(*rgb)
+            else:
+                assert hs is not None
+                hue, sat = hs_to_bytes(*hs)
+            if brightness is not None:
+                await self.send(p.set_hs_brightness_and_power(hue, sat, brightness, True), address)
+            else:
+                await self.send(p.set_hs_and_power(hue, sat, rgb or hs_bytes_to_rgb(hue, sat), True), address)
+        elif color_temp is not None:
+            await self.send(p.set_color_temp_and_power(color_temp, True), address)
+            if brightness is not None:
+                await self.send(p.set_brightness(brightness), address)
+        elif brightness is not None:
+            await self.send(p.set_brightness_and_power(brightness, True), address)
+        else:
+            await self.send(p.set_power(True), address)
+
+    async def turn_off(self, address: int = ADDRESS_BROADCAST, *, delay: int | None = None) -> None:
+        """Turn off now, or after ``delay`` seconds."""
+        await self.send(p.turn_off_after(delay) if delay else p.set_power(False), address)
+
+    async def set_brightness(self, level: int, address: int = ADDRESS_BROADCAST) -> None:
+        """Set brightness 0-255 without changing on/off."""
+        await self.send(p.set_brightness(level), address)
+
+    async def set_rgb(self, red: int, green: int, blue: int, address: int = ADDRESS_BROADCAST) -> None:
+        """Set color from RGB (converted like the app does)."""
+        await self.send(p.set_rgb(red, green, blue), address)
+
+    async def set_hs(self, hue: float, saturation: float, address: int = ADDRESS_BROADCAST) -> None:
+        """Set color from hue (degrees) and saturation (percent)."""
+        await self.send(p.set_hs(*hs_to_bytes(hue, saturation)), address)
+
+    async def set_color_temp(self, color_temp: int, address: int = ADDRESS_BROADCAST) -> None:
+        """Set color temperature 0-100 (and turn on, as the app does)."""
+        await self.send(p.set_color_temp_and_power(color_temp, True), address)
+
+    async def set_effect(
+        self,
+        effect: Effect | int,
+        address: int = ADDRESS_BROADCAST,
+        *,
+        speed: float | None = None,
+        switch_time: int | None = None,
+        fade: int = 0,
+    ) -> None:
+        """Start a built-in effect. ``speed`` is 0-100 like the app; or give ``switch_time``."""
+        if speed is not None and switch_time is not None:
+            raise ValueError("give speed or switch_time, not both")
+        if switch_time is None:
+            switch_time = effect_speed_to_switch_time(50 if speed is None else speed)
+        await self.send(p.set_effect(effect, switch_time, fade), address)
+
+    async def stop_effect(self, address: int = ADDRESS_BROADCAST) -> None:
+        await self.send(p.stop_effect(), address)
+
+    # --- Scenes, groups, settings -----------------------------------------------------------------
+
+    async def call_scene(self, scene: int, address: int = ADDRESS_BROADCAST) -> None:
+        await self.send(p.call_scene(scene), address)
+
+    async def store_scene(self, scene: int, addresses: Iterable[int] | None = None) -> None:
+        """Save each lamp's current state as ``scene`` (all known lamps if ``addresses`` is None)."""
+        for address in list(addresses) if addresses is not None else list(self._lights):
+            light = self._lights.get(address)
+            if light is None or light.state.data_type is None:
+                raise ProtocolError(f"no state known for lamp 0x{address:02X}; wait for a status report")
+            await self.send(p.store_scene(scene, light.state), address)
+
+    async def delete_scene(self, scene: int, address: int = ADDRESS_BROADCAST) -> None:
+        await self.send(p.delete_scene(scene), address)
+
+    async def add_to_group(self, group: int, address: int) -> None:
+        await self.send(p.set_group_membership(group, True), address)
+
+    async def remove_from_group(self, group: int, address: int) -> None:
+        await self.send(p.set_group_membership(group, False), address)
+
+    async def set_name(self, name: str, address: int) -> None:
+        await self.send(p.set_name(name), address)
+
+    async def set_power_on_memory(self, enabled: bool, address: int = ADDRESS_BROADCAST) -> None:
+        await self.send(p.set_power_on_memory(enabled), address)
+
+    async def sync_time(self, address: int = ADDRESS_BROADCAST, when: datetime | None = None) -> None:
+        """Set the lamps' clock (to now by default); the app does this on connect."""
+        await self.send(p.set_time(MeshTime.from_datetime(when or datetime.now())), address)
+
+    async def reset(self, address: int) -> None:
+        """Remove a lamp from this mesh; it goes back to the default mesh."""
+        if address == ADDRESS_BROADCAST:
+            raise ValueError("refusing to reset every lamp at once; give one address")
+        await self.send(p.kick_out(), address)
+
+    # --- Queries ----------------------------------------------------------------------------------
+
+    async def refresh(self, address: int = ADDRESS_BROADCAST) -> None:
+        """Ask lamps to report details and state; answers arrive as events."""
+        await self.send(p.get_device_details(), address)
+
+    async def get_details(self, address: int, timeout: float = DEFAULT_RESPONSE_TIMEOUT) -> DeviceDetails:
+        """Device type, firmware version and MAC of one lamp."""
+        return await self._request_typed(p.get_device_details(), address, DeviceDetails, timeout)
+
+    async def get_name(self, address: int, timeout: float = DEFAULT_RESPONSE_TIMEOUT) -> str:
+        return (await self._request_typed(p.get_name(), address, p.NameReport, timeout)).name
+
+    async def get_groups(self, address: int, timeout: float = DEFAULT_RESPONSE_TIMEOUT) -> tuple[int, ...]:
+        return (await self._request_typed(p.get_groups(), address, p.GroupReport, timeout)).groups
+
+    async def get_scenes(self, address: int, timeout: float = DEFAULT_RESPONSE_TIMEOUT) -> tuple[int, ...]:
+        return (await self._request_typed(p.get_scenes(), address, p.SceneReport, timeout)).scenes
+
+    async def get_time(self, address: int, timeout: float = DEFAULT_RESPONSE_TIMEOUT) -> MeshTime:
+        return (await self._request_typed(p.get_time(), address, p.TimeReport, timeout)).time
+
+    async def get_power_on_memory(self, address: int, timeout: float = DEFAULT_RESPONSE_TIMEOUT) -> bool:
+        report = await self._request_typed(p.get_power_on_memory(), address, p.PowerOnMemoryReport, timeout)
+        return report.enabled
