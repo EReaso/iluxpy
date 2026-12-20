@@ -13,8 +13,7 @@ and bulbs that use the *iLUX Mesh* app). No cloud, no account, no gateway.
 * A protocol write-up in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 > **Status: alpha.** The protocol was reverse-engineered from the Android app, and the crypto is
-> verified against the app's own code. It has not yet been run against real lamps; please report
-> what works and what doesn't.
+> verified against the app's own code. Please report what works and what doesn't.
 
 ## Install
 
@@ -116,7 +115,6 @@ already in use. `iluxpy new-mesh` makes up a fresh name and password the way the
 
 ## Known gaps
 
-* Not yet tested on hardware (see *Status* above).
 * Color temperature is passed through as the app's 0-100 scale; which end is warm still needs
   checking on a real lamp.
 * On macOS, Bluetooth addresses are UUIDs. The MAC needed for encryption is taken from the
