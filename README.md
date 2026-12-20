@@ -1,5 +1,9 @@
 # iluxpy
 
+> **AI usage:** this project was written with substantial help from AI coding tools (Claude),
+> including the protocol reverse-engineering, library code, tests and documentation. Changes are
+> reviewed by a human, but treat it with the same caution as any alpha-quality code.
+
 Local Bluetooth control of **iLUX Mesh** lights (Lighting EVER / LE / Lepro floodlights, strips
 and bulbs that use the *iLUX Mesh* app). No cloud, no account, no gateway.
 
@@ -136,12 +140,6 @@ The crypto tests use vectors produced by the app itself:
   with `tools/gen_native_vectors.py`.
 * `tests/data/app_vectors.json`: outputs recorded from the app's Java login and color
   routines. The harness that produced them is not distributed because it reproduces app code.
-
-## AI usage
-
-This project was written with substantial help from AI coding tools (Claude), including the
-protocol reverse-engineering, library code, tests and documentation. Changes are reviewed by a
-human, but treat it with the same caution as any alpha-quality code.
 
 ## Disclaimer
 
