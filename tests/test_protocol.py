@@ -61,8 +61,9 @@ def test_builders(command: p.Command, expected: str) -> None:
 def test_builder_validation() -> None:
     with pytest.raises(ValueError):
         p.set_brightness(256)
+    assert raw(p.set_color_temp_and_power(255, True)) == "f3:09ff01"
     with pytest.raises(ValueError):
-        p.set_color_temp_and_power(101)
+        p.set_color_temp_and_power(256)
     with pytest.raises(ValueError):
         p.set_name("much too long")
     with pytest.raises(InvalidCredentialsError):
@@ -123,6 +124,26 @@ def test_status_apply_keeps_other_fields() -> None:
     assert (state.is_on, state.brightness, state.hue, state.color_temp) == (True, 100, 10, 40)
     p.parse_status(0x81, bytes.fromhex("81010503e80300000101")).apply_to(state)
     assert state.effect_active and state.effect == Effect.SEVEN_COLORS and state.effect_switch_time == 1000
+
+
+def test_online_status_does_not_overwrite_hue_sat_or_hops() -> None:
+    state = LightState(0x20, online=True, is_on=True, data_type=DataType.COLOR, brightness=90, hue=21, saturation=125)
+    state.ttc, state.hops = 1, 2
+    # Real lamps report placeholder hue=0, sat=255 and MAC hint bytes 7-9 in 0xDC.
+    (report,) = p.decode_notification(notification(0x20, Opcode.ONLINE_STATUS, bytes.fromhex("209703015900ffe46868")))
+    assert isinstance(report, p.StatusReport)
+    assert report.from_online_status is True
+    report.apply_to(state)
+    assert (state.online, state.is_on, state.brightness) == (True, True, 0x59)
+    assert (state.hue, state.saturation) == (21, 125)
+    assert (state.ttc, state.hops) == (1, 2)
+
+    # 0xDB (DEVICE_STATE) carries authoritative hue, saturation, ttc and hops.
+    (db_report,) = p.decode_notification(notification(0x20, Opcode.DEVICE_STATE, bytes.fromhex("200103015a06abe40000")))
+    assert isinstance(db_report, p.StatusReport)
+    assert db_report.from_online_status is False
+    db_report.apply_to(state)
+    assert (state.brightness, state.hue, state.saturation, state.ttc, state.hops) == (0x5A, 6, 171, 0, 0)
 
 
 def test_decode_query_responses() -> None:

@@ -373,3 +373,21 @@ async def test_refresh_and_get_details_uses_mac_hint() -> None:
     assert detail_cmds and detail_cmds[-1][2:5] == expected_hint
     assert any(op == Opcode.DEVICE_INFO_GET for _, op, _ in sim.commands)
     await mesh.disconnect()
+
+
+async def test_turn_on_color_survives_placeholder_online_status() -> None:
+    sim = make_sim()
+    mesh = await connected(sim)
+    await mesh.wait_for_lights(count=2, timeout=1)
+    # Send a warm-white HS color without brightness (subcmd 0x05, carries full-brightness RGB).
+    await mesh.turn_on(0x81, hs=(30.0, 50.0))
+    state = mesh.lights[0x81].state
+    assert (state.hue, state.saturation) == (21, 85)
+    # Verify subcmd 0x05 carried full-brightness RGB (255, 191, 128), not half-bright HSL.
+    color_cmds = [params for dst, op, params in sim.commands if dst == 0x81 and op == Opcode.STATE_SET]
+    assert color_cmds[-1][:7] == bytes([5, 21, 85, 1, 255, 191, 128])
+    # A real-lamp 0xDC with placeholder hue=0, sat=255 must keep the sent color and update brightness.
+    assert sim.client is not None
+    sim.client.push(0x81, Opcode.ONLINE_STATUS, bytes.fromhex("819703017700ff810000"))
+    assert (state.brightness, state.hue, state.saturation) == (0x77, 21, 85)
+    await mesh.disconnect()

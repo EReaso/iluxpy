@@ -26,7 +26,7 @@ from bleak.exc import BleakCharacteristicNotFoundError, BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from . import protocol as p
-from .color import hs_bytes_to_rgb, hs_to_bytes, rgb_to_hs_bytes
+from .color import hs_to_bytes, hs_to_rgb, rgb_to_hs_bytes
 from .const import (
     ADDRESS_BROADCAST,
     CCCD_UUID,
@@ -35,6 +35,8 @@ from .const import (
     CHAR_PAIR_UUID,
     EFFECT_SWITCH_TIME_MAX,
     EFFECT_SWITCH_TIME_MIN,
+    GROUP_ADDRESS_BASE,
+    DataType,
     Effect,
 )
 from .credentials import derive_password
@@ -557,6 +559,35 @@ class IluxMesh:
             await asyncio.sleep(0.1)
         return self.lights
 
+    def _targets(self, address: int) -> list[Light]:
+        """Known lamps targeted by ``address`` (one lamp, a group, or broadcast)."""
+        if address == ADDRESS_BROADCAST:
+            return list(self._lights.values())
+        if address >= GROUP_ADDRESS_BASE:
+            group = address - GROUP_ADDRESS_BASE
+            return [light for light in self._lights.values() if light.groups and group in light.groups]
+        light = self._lights.get(address)
+        return [light] if light is not None else []
+
+    def _remember_color(
+        self,
+        address: int,
+        hue: int,
+        saturation: int,
+        *,
+        brightness: int | None = None,
+        is_on: bool | None = None,
+    ) -> None:
+        """Keep cached hue/saturation in sync after sending color, since 0xDC reports omit them."""
+        for light in self._targets(address):
+            light.state.data_type = DataType.COLOR
+            light.state.hue = hue
+            light.state.saturation = saturation
+            if brightness is not None:
+                light.state.brightness = brightness
+            if is_on is not None:
+                light.state.is_on = is_on
+
     # --- Light control ----------------------------------------------------------------------------
 
     async def turn_on(
@@ -570,20 +601,23 @@ class IluxMesh:
     ) -> None:
         """Turn on, optionally setting brightness (0-255) and one of ``rgb``, ``hs`` or ``color_temp``.
 
-        ``hs`` is hue in degrees and saturation in percent; ``color_temp`` is 0-100.
+        ``hs`` is HSV hue in degrees and saturation in percent; ``color_temp`` is 0-255.
         """
         if sum(x is not None for x in (rgb, hs, color_temp)) > 1:
             raise ValueError("give at most one of rgb, hs and color_temp")
         if rgb is not None or hs is not None:
             if rgb is not None:
                 hue, sat = rgb_to_hs_bytes(*rgb)
+                rgb_bytes = rgb
             else:
                 assert hs is not None
                 hue, sat = hs_to_bytes(*hs)
+                rgb_bytes = hs_to_rgb(*hs)
             if brightness is not None:
                 await self.send(p.set_hs_brightness_and_power(hue, sat, brightness, True), address)
             else:
-                await self.send(p.set_hs_and_power(hue, sat, rgb or hs_bytes_to_rgb(hue, sat), True), address)
+                await self.send(p.set_hs_and_power(hue, sat, rgb_bytes, True), address)
+            self._remember_color(address, hue, sat, brightness=brightness, is_on=True)
         elif color_temp is not None:
             await self.send(p.set_color_temp_and_power(color_temp, True), address)
             if brightness is not None:
@@ -603,14 +637,18 @@ class IluxMesh:
 
     async def set_rgb(self, red: int, green: int, blue: int, address: int = ADDRESS_BROADCAST) -> None:
         """Set color from RGB (converted like the app does)."""
-        await self.send(p.set_rgb(red, green, blue), address)
+        hue, sat = rgb_to_hs_bytes(red, green, blue)
+        await self.send(p.set_hs(hue, sat), address)
+        self._remember_color(address, hue, sat)
 
     async def set_hs(self, hue: float, saturation: float, address: int = ADDRESS_BROADCAST) -> None:
-        """Set color from hue (degrees) and saturation (percent)."""
-        await self.send(p.set_hs(*hs_to_bytes(hue, saturation)), address)
+        """Set color from HSV hue (degrees) and saturation (percent)."""
+        hue_byte, sat_byte = hs_to_bytes(hue, saturation)
+        await self.send(p.set_hs(hue_byte, sat_byte), address)
+        self._remember_color(address, hue_byte, sat_byte)
 
     async def set_color_temp(self, color_temp: int, address: int = ADDRESS_BROADCAST) -> None:
-        """Set color temperature 0-100 (and turn on, as the app does)."""
+        """Set color temperature 0-255 (and turn on, as the app does)."""
         await self.send(p.set_color_temp_and_power(color_temp, True), address)
 
     async def set_effect(

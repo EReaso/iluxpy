@@ -137,7 +137,7 @@ def set_hs_brightness_and_power(hue: int, saturation: int, level: int, on: bool 
 
 
 def set_color_temp_and_power(color_temp: int, on: bool = True) -> Command:
-    """Set color temperature 0-100 and on/off (``callSwitchAndCct``)."""
+    """Set color temperature 0-255 and on/off (``callSwitchAndCct``)."""
     return _state(StateCommand.SWITCH_AND_CCT, _byte("color_temp", color_temp, CCT_MIN, CCT_MAX), int(on))
 
 
@@ -390,13 +390,21 @@ class StatusReport:
     hops: int | None = None
     mac_hint: bytes = b""
     """Bytes 7-9 of the report; the app passes them back to target one lamp during setup."""
+    from_online_status: bool = False
+    """True when decoded from :attr:`Opcode.ONLINE_STATUS` (0xDC), which omits real hue/sat."""
 
     def apply_to(self, state: LightState) -> None:
-        """Merge this report into ``state``, like ``MeshDevice.refresh`` does."""
+        """Merge this report into ``state``, like ``MeshDevice.refresh`` / ``AppMesh`` does.
+
+        Real lamps send placeholder ``hue=0, saturation=255`` and a 3-byte MAC hint in
+        ``0xDC`` (``ONLINE_STATUS``); only ``0xDB`` (``DEVICE_STATE``) carries authoritative
+        hue, saturation, ``ttc`` and ``hops``.
+        """
         state.online = self.online
         state.data_type = self.data_type
-        state.ttc = self.ttc
-        state.hops = self.hops
+        if not self.from_online_status:
+            state.ttc = self.ttc
+            state.hops = self.hops
         if self.data_type == DataType.DYNAMIC:
             state.is_on = True
             state.effect = self.effect
@@ -405,7 +413,12 @@ class StatusReport:
             return
         if self.is_on is not None:
             state.is_on = self.is_on
-        for name in ("brightness", "hue", "saturation", "color_temp"):
+        fields: tuple[str, ...] = (
+            ("brightness", "color_temp")
+            if self.from_online_status
+            else ("brightness", "hue", "saturation", "color_temp")
+        )
+        for name in fields:
             value = getattr(self, name)
             if value is not None:
                 setattr(state, name, value)
@@ -468,7 +481,13 @@ Event = (
 )
 
 
-def parse_status(address: int, params: bytes, *, include_mac_hint: bool = True) -> StatusReport:
+def parse_status(
+    address: int,
+    params: bytes,
+    *,
+    include_mac_hint: bool = True,
+    from_online_status: bool = False,
+) -> StatusReport:
     """Decode the 10-byte state block shared by 0xDC and 0xDB (``MeshDevice(byte[])``)."""
     data_type = enum_or_int(DataType, params[2])
     is_on: bool | None = None
@@ -503,6 +522,7 @@ def parse_status(address: int, params: bytes, *, include_mac_hint: bool = True) 
         ttc=params[8],
         hops=params[9],
         mac_hint=bytes(params[7:10]) if include_mac_hint else b"",
+        from_online_status=from_online_status,
     )
 
 
@@ -526,9 +546,9 @@ def decode_notification(notification: Notification) -> list[Event]:
         # The app ignores entries whose bytes 7-9 are all zero.
         if params[7:10] == b"\0\0\0":
             return []
-        return [parse_status(params[0], params)]
+        return [parse_status(params[0], params, include_mac_hint=True, from_online_status=True)]
     if op == Opcode.DEVICE_STATE:
-        return [parse_status(source, params, include_mac_hint=False)]
+        return [parse_status(source, params, include_mac_hint=False, from_online_status=False)]
     if op == Opcode.GROUP_INFO:
         groups = tuple(b for b in params[:MAX_GROUPS_PER_DEVICE] if b != 0xFF)
         return [GroupReport(source, groups)]

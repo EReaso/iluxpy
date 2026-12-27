@@ -344,7 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
     cgroup = s.add_mutually_exclusive_group()
     cgroup.add_argument("--rgb", type=_rgb, metavar="RRGGBB")
     cgroup.add_argument("--hs", type=float, nargs=2, metavar=("HUE", "SAT"))
-    cgroup.add_argument("--ct", type=int, metavar="0-100", help="color temperature")
+    cgroup.add_argument("--ct", type=int, metavar="0-255", help="color temperature")
     s.set_defaults(func=cmd_on)
 
     s = sub.add_parser("off", parents=[conn, target], help="turn off")
@@ -361,7 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_color)
 
     s = sub.add_parser("ct", parents=[conn, target], help="set color temperature")
-    s.add_argument("value", type=int, metavar="0-100")
+    s.add_argument("value", type=int, metavar="0-255")
     s.set_defaults(func=cmd_ct)
 
     s = sub.add_parser("effect", parents=[conn, target], help="start a built-in effect, or `effect stop`")

@@ -59,7 +59,7 @@ PAIR_OPCODE_FAILED = 0x0E
 LEVEL_MIN = 0
 LEVEL_MAX = 255
 CCT_MIN = 0
-CCT_MAX = 100
+CCT_MAX = 255
 
 
 class Opcode(IntEnum):

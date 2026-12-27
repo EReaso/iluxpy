@@ -40,7 +40,7 @@ class LightState:
     saturation: int | None = None
     """0-255 (device units); see :attr:`hs_color`."""
     color_temp: int | None = None
-    """0-100, as the app's slider."""
+    """0-255, as the app's slider."""
     effect: Effect | int | None = None
     effect_switch_time: int | None = None
     effect_fade: int | None = None
