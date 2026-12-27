@@ -1,8 +1,9 @@
 # iluxpy
 
-> **AI usage:** this project was written with substantial help from AI coding tools (Claude),
-> including the protocol reverse-engineering, library code, tests and documentation. Changes are
-> reviewed by a human, but treat it with the same caution as any alpha-quality code.
+> **Vibecoded, for personal use.** This project was written almost entirely with AI coding tools
+> (Claude), including the protocol reverse-engineering, code, tests and documentation. It is designed
+> for my own personal use and shared as-is in case it helps someone else: expect rough edges, and no
+> support or stability guarantees.
 
 Local Bluetooth control of **iLUX Mesh** lights (Lighting EVER / LE / Lepro floodlights, strips
 and bulbs that use the *iLUX Mesh* app). No cloud, no account, no gateway.
