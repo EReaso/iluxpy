@@ -58,6 +58,23 @@ _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$")
 
 DEFAULT_RESPONSE_TIMEOUT = 5.0
 
+
+class _BluezFakeCccdError(ProtocolError):
+    """Unpatched BlueZ synthesized a 0x2902 CCCD over the 0x2901 'Status' descriptor."""
+
+
+def _proxy_client_class() -> type[BleakClientWithServiceCache]:
+    """Return a BleakClientWithServiceCache subclass that skips local BlueZ scanners."""
+
+    class _ProxyBleakClient(BleakClientWithServiceCache):
+        def _async_get_backend_for_ble_device(self, manager: Any, scanner: Any, ble_device: BLEDevice) -> Any:
+            if getattr(scanner, "connector", None) is None:
+                return None
+            return super()._async_get_backend_for_ble_device(manager, scanner, ble_device)  # type: ignore[misc]
+
+    return _ProxyBleakClient
+
+
 EventCallback = Callable[[p.Event], None]
 LightCallback = Callable[[Light], None]
 _T = TypeVar("_T")
@@ -212,18 +229,44 @@ class IluxMesh:
             if self.connected:
                 return
             attempts = 2 if self._client_factory is None else 1
-            for attempt in range(attempts):
-                client = await self._open_client()
+            skip_bluez = False
+            bluez_err: _BluezFakeCccdError | None = None
+            attempt = 0
+            while attempt < attempts:
+                try:
+                    client = await self._open_client(skip_bluez=skip_bluez)
+                except BleakError:
+                    if bluez_err is not None:
+                        raise bluez_err from None
+                    raise
                 try:
                     await self._login(client)
                     await self._start_notify(client)
                     # Ask the connected lamp to start forwarding mesh status (MeshAdapter.onLogin).
                     await client.write_gatt_char(CHAR_NOTIFY_UUID, b"\x01", response=True)
+                except _BluezFakeCccdError as err:
+                    self._session_key = None
+                    with contextlib.suppress(Exception):
+                        await client.disconnect()
+                    if (
+                        not skip_bluez
+                        and self._client_factory is None
+                        and hasattr(client, "_async_get_backend_for_ble_device")
+                    ):
+                        _LOGGER.debug(
+                            "%s: local BlueZ hit #2383; retrying through a Bluetooth proxy",
+                            self.address,
+                        )
+                        skip_bluez = True
+                        bluez_err = err
+                        continue
+                    raise
                 except BleakError as err:
                     self._session_key = None
                     with contextlib.suppress(Exception):
                         await client.disconnect()
-                    if attempt + 1 < attempts:
+                    attempt += 1
+                    if attempt < attempts:
                         _LOGGER.debug("%s: transient BLE error during login (%s); retrying once", self.address, err)
                         await asyncio.sleep(0.5)
                         continue
@@ -238,11 +281,12 @@ class IluxMesh:
                 break
         self._fire_connection(True)
 
-    async def _open_client(self) -> _GattClient:
+    async def _open_client(self, *, skip_bluez: bool = False) -> _GattClient:
         if self._client_factory is not None:
             return await self._client_factory(self._ble_device, self._on_disconnected)
+        client_class = _proxy_client_class() if skip_bluez else BleakClientWithServiceCache
         return await establish_connection(
-            BleakClientWithServiceCache,
+            client_class,
             self._ble_device,
             f"iLUX {self._mesh_name} ({self._ble_device.address})",
             disconnected_callback=self._on_disconnected,
@@ -282,7 +326,7 @@ class IluxMesh:
             except Exception:
                 value = b""
             if value and len(value) != 2:
-                raise ProtocolError(
+                raise _BluezFakeCccdError(
                     f"{self.address}: BlueZ misidentified handle 0x{cccd.handle:04x} ({value!r}) "
                     "as a 0x2902 CCCD (BlueZ issue #2383); patch BlueZ or connect via an ESPHome Bluetooth proxy"
                 )

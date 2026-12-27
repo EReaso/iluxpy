@@ -37,8 +37,18 @@ def test_parse_unprovisioned_lamp() -> None:
     assert adv is not None and adv.is_unprovisioned and adv.derived_password == "5188"
 
 
+def test_parse_passive_lamp_advertisement() -> None:
+    passive = bytes.fromhex("110203020138")
+    adv = parse_advertisement(DEVICE, advert("261638", {0x0211: passive}))
+    assert adv is not None
+    assert adv.mesh_name == "261638" and adv.mesh_address is None
+    assert adv.mesh_uuid == 0x0211 and adv.mac_bytes == bytes.fromhex("03020138")
+    assert adv.derived_password == "0871"
+
+
 def test_ignore_other_devices() -> None:
     assert parse_advertisement(DEVICE, advert("191430", {})) is None
     assert parse_advertisement(DEVICE, advert("191430", {0x004C: PAYLOAD})) is None
     assert parse_advertisement(DEVICE, advert("191430", {0x0211: PAYLOAD[:5]})) is None
+    assert parse_advertisement(DEVICE, advert("191430", {0x0211: PAYLOAD[:6]})) is None
     assert parse_advertisement(DEVICE, advert(None, {0x0211: PAYLOAD})) is None

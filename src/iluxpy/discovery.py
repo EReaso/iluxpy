@@ -21,10 +21,11 @@ from bleak import BleakScanner
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 
-from .const import VENDOR_ID
+from .const import VENDOR_ID, VENDOR_ID_BYTES
 from .credentials import derive_password, is_default_mesh
 
 MANUFACTURER_DATA_LENGTH = 11
+PASSIVE_MANUFACTURER_DATA_LENGTH = 6
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,20 +55,39 @@ class IluxAdvertisement:
 
 
 def parse_advertisement(device: BLEDevice, adv: AdvertisementData) -> IluxAdvertisement | None:
-    """Return details if ``adv`` looks like an iLUX Mesh lamp, otherwise ``None``."""
+    """Return details if ``adv`` looks like an iLUX Mesh lamp, otherwise ``None``.
+
+    Lamps broadcast a 6-byte Telink record (``11 02`` + 4 MAC bytes) in passive adverts and a
+    longer 11+ byte record (adding product UUID, status and mesh address) in active scan
+    responses. Both are accepted; passive adverts leave ``mesh_address``, ``product_uuid`` and
+    ``status`` as ``None``.
+    """
     data = adv.manufacturer_data.get(VENDOR_ID)
-    if data is None or len(data) < MANUFACTURER_DATA_LENGTH:
+    if data is None or len(data) < PASSIVE_MANUFACTURER_DATA_LENGTH:
         return None
     name = adv.local_name or device.name
     if not name:
         return None
+    if len(data) >= MANUFACTURER_DATA_LENGTH:
+        return IluxAdvertisement(
+            address=device.address,
+            mesh_name=name,
+            mesh_address=data[9] | (data[10] << 8),
+            mesh_uuid=data[0] | (data[1] << 8),
+            product_uuid=data[6] | (data[7] << 8),
+            status=data[8],
+            mac_bytes=bytes(data[2:6]),
+            rssi=adv.rssi,
+        )
+    if data[:2] != VENDOR_ID_BYTES:
+        return None
     return IluxAdvertisement(
         address=device.address,
         mesh_name=name,
-        mesh_address=data[9] | (data[10] << 8),
+        mesh_address=None,
         mesh_uuid=data[0] | (data[1] << 8),
-        product_uuid=data[6] | (data[7] << 8),
-        status=data[8],
+        product_uuid=None,
+        status=None,
         mac_bytes=bytes(data[2:6]),
         rssi=adv.rssi,
     )
