@@ -468,7 +468,7 @@ Event = (
 )
 
 
-def parse_status(address: int, params: bytes) -> StatusReport:
+def parse_status(address: int, params: bytes, *, include_mac_hint: bool = True) -> StatusReport:
     """Decode the 10-byte state block shared by 0xDC and 0xDB (``MeshDevice(byte[])``)."""
     data_type = enum_or_int(DataType, params[2])
     is_on: bool | None = None
@@ -502,7 +502,7 @@ def parse_status(address: int, params: bytes) -> StatusReport:
         effect_fade=fade,
         ttc=params[8],
         hops=params[9],
-        mac_hint=bytes(params[7:10]),
+        mac_hint=bytes(params[7:10]) if include_mac_hint else b"",
     )
 
 
@@ -528,7 +528,7 @@ def decode_notification(notification: Notification) -> list[Event]:
             return []
         return [parse_status(params[0], params)]
     if op == Opcode.DEVICE_STATE:
-        return [parse_status(source, params)]
+        return [parse_status(source, params, include_mac_hint=False)]
     if op == Opcode.GROUP_INFO:
         groups = tuple(b for b in params[:MAX_GROUPS_PER_DEVICE] if b != 0xFF)
         return [GroupReport(source, groups)]

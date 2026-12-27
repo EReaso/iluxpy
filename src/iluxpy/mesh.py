@@ -22,12 +22,14 @@ from datetime import datetime
 from typing import Any, Protocol, TypeVar
 
 from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from . import protocol as p
 from .color import hs_bytes_to_rgb, hs_to_bytes, rgb_to_hs_bytes
 from .const import (
     ADDRESS_BROADCAST,
+    CCCD_UUID,
     CHAR_COMMAND_UUID,
     CHAR_NOTIFY_UUID,
     CHAR_PAIR_UUID,
@@ -130,6 +132,7 @@ class IluxMesh:
         self._connect_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
         self._lights: dict[int, Light] = {}
+        self._mac_hints: dict[int, bytes] = {}
         self._event_callbacks: list[EventCallback] = []
         self._light_callbacks: dict[int | None, list[LightCallback]] = {}
         self._connection_callbacks: list[Callable[[bool], None]] = []
@@ -174,6 +177,8 @@ class IluxMesh:
     def set_ble_device(self, ble_device: BLEDevice) -> None:
         """Use a newer :class:`BLEDevice` for the next connection (e.g. from Home Assistant)."""
         self._ble_device = ble_device
+        if _MAC_RE.match(ble_device.address):
+            self._mac_bytes = mac_to_bytes(ble_device.address)
 
     # --- Callbacks --------------------------------------------------------------------------------
 
@@ -206,19 +211,31 @@ class IluxMesh:
         async with self._connect_lock:
             if self.connected:
                 return
-            client = await self._open_client()
-            try:
-                await self._login(client)
-                await client.start_notify(CHAR_NOTIFY_UUID, self._on_notification)
-                # Ask the connected lamp to start forwarding mesh status (MeshAdapter.onLogin).
-                await client.write_gatt_char(CHAR_NOTIFY_UUID, b"\x01", response=True)
-            except BaseException:
-                self._session_key = None
-                with contextlib.suppress(Exception):
-                    await client.disconnect()
-                raise
-            self._client = client
-            _LOGGER.debug("%s: logged in to mesh %r", self.address, self._mesh_name)
+            attempts = 2 if self._client_factory is None else 1
+            for attempt in range(attempts):
+                client = await self._open_client()
+                try:
+                    await self._login(client)
+                    await self._start_notify(client)
+                    # Ask the connected lamp to start forwarding mesh status (MeshAdapter.onLogin).
+                    await client.write_gatt_char(CHAR_NOTIFY_UUID, b"\x01", response=True)
+                except BleakError as err:
+                    self._session_key = None
+                    with contextlib.suppress(Exception):
+                        await client.disconnect()
+                    if attempt + 1 < attempts:
+                        _LOGGER.debug("%s: transient BLE error during login (%s); retrying once", self.address, err)
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise
+                except BaseException:
+                    self._session_key = None
+                    with contextlib.suppress(Exception):
+                        await client.disconnect()
+                    raise
+                self._client = client
+                _LOGGER.debug("%s: logged in to mesh %r", self.address, self._mesh_name)
+                break
         self._fire_connection(True)
 
     async def _open_client(self) -> _GattClient:
@@ -238,6 +255,63 @@ class IluxMesh:
         await client.write_gatt_char(CHAR_PAIR_UUID, request, response=True)
         response = await client.read_gatt_char(CHAR_PAIR_UUID)
         self._session_key = check_pair_response(self._mesh_name, self._mesh_password, login_random, response)
+
+    async def _start_notify(self, client: _GattClient) -> None:
+        """Subscribe to status notifications, handling Telink's missing 0x2902 CCCD.
+
+        iLUX (Telink TLSR825x) lamps declare ``CHAR_NOTIFY_UUID`` with the ``notify`` property
+        and only a ``0x2901`` User Description ("Status"), omitting the standard ``0x2902`` CCCD.
+        Notifications are enabled by writing ``0x01`` to ``CHAR_NOTIFY_UUID`` itself.
+
+        - Unpatched BlueZ synthesizes a fake ``0x2902`` at the ``0x2901`` handle (BlueZ #2383);
+          writing it via ``StartNotify`` hangs for 30 s and tears down the link. Detect that
+          beforehand so we fail fast with a clear error.
+        - ``bleak-esphome`` before PR #450 refuses ``start_notify`` when no ``0x2902`` exists.
+          When using ``ESPHomeClient`` without a CCCD, subscribe directly on the proxy without
+          writing a CCCD, storing the cancel callback where ``stop_notify``/disconnect clean it up.
+        """
+        backend = getattr(client, "_backend", None)
+        backend_names = {cls.__name__ for cls in type(backend).__mro__} if backend is not None else set()
+        services = getattr(client, "services", None)
+        char = services.get_characteristic(CHAR_NOTIFY_UUID) if services is not None else None
+        cccd = char.get_descriptor(CCCD_UUID) if char is not None else None
+
+        if "BleakClientBlueZDBus" in backend_names and cccd is not None:
+            try:
+                value = bytes(await client.read_gatt_descriptor(cccd.handle))  # type: ignore[attr-defined]
+            except Exception:
+                value = b""
+            if value and len(value) != 2:
+                raise ProtocolError(
+                    f"{self.address}: BlueZ misidentified handle 0x{cccd.handle:04x} ({value!r}) "
+                    "as a 0x2902 CCCD (BlueZ issue #2383); patch BlueZ or connect via an ESPHome Bluetooth proxy"
+                )
+
+        if "ESPHomeClient" in backend_names and char is not None and cccd is None:
+            api_client = getattr(backend, "_client", None)
+            notify_cancels = getattr(backend, "_notify_cancels", None)
+            address_as_int = getattr(backend, "_address_as_int", None)
+            if (
+                api_client is not None
+                and hasattr(api_client, "bluetooth_gatt_start_notify")
+                and isinstance(notify_cancels, dict)
+                and isinstance(address_as_int, int)
+                and char.handle not in notify_cancels
+            ):
+                _LOGGER.debug(
+                    "%s: %s has no 0x2902 CCCD; subscribing via ESPHome proxy without CCCD write",
+                    self.address,
+                    CHAR_NOTIFY_UUID,
+                )
+                notify_cancels[char.handle] = await api_client.bluetooth_gatt_start_notify(
+                    address_as_int,
+                    char.handle,
+                    lambda _handle, data: self._on_notification(char, bytearray(data)),
+                    30.0,
+                )
+                return
+
+        await client.start_notify(CHAR_NOTIFY_UUID, self._on_notification)
 
     async def disconnect(self) -> None:
         """Close the connection."""
@@ -385,6 +459,8 @@ class IluxMesh:
 
     def _apply_event(self, event: p.Event) -> Light | None:
         if isinstance(event, p.StatusReport):
+            if event.mac_hint and any(event.mac_hint):
+                self._mac_hints[event.address] = event.mac_hint
             light = self._light(event.address)
             event.apply_to(light.state)
             return light
@@ -536,12 +612,17 @@ class IluxMesh:
     # --- Queries ----------------------------------------------------------------------------------
 
     async def refresh(self, address: int = ADDRESS_BROADCAST) -> None:
-        """Ask lamps to report details and state; answers arrive as events."""
-        await self.send(p.get_device_details(), address)
+        """Ask lamps to report their current state; answers arrive as events."""
+        await self.send(p.get_device_info(), address)
 
     async def get_details(self, address: int, timeout: float = DEFAULT_RESPONSE_TIMEOUT) -> DeviceDetails:
         """Device type, firmware version and MAC of one lamp."""
-        return await self._request_typed(p.get_device_details(), address, DeviceDetails, timeout)
+        return await self._request_typed(
+            p.get_device_details(self._mac_hints.get(address, b"")),
+            address,
+            DeviceDetails,
+            timeout,
+        )
 
     async def get_name(self, address: int, timeout: float = DEFAULT_RESPONSE_TIMEOUT) -> str:
         return (await self._request_typed(p.get_name(), address, p.NameReport, timeout)).name

@@ -7,12 +7,13 @@ from bleak.backends.device import BLEDevice
 
 from iluxpy import IluxMesh, group_address
 from iluxpy import protocol as p
-from iluxpy.const import ADDRESS_BROADCAST, DataType, DeviceType, Effect, Opcode
+from iluxpy.const import ADDRESS_BROADCAST, CCCD_UUID, CHAR_NOTIFY_UUID, DataType, DeviceType, Effect, Opcode
 from iluxpy.discovery import IluxAdvertisement
 from iluxpy.exceptions import (
     AuthenticationError,
     InvalidCredentialsError,
     NotConnectedError,
+    ProtocolError,
     ResponseTimeoutError,
 )
 from iluxpy.mesh import effect_speed_to_switch_time, switch_time_to_effect_speed
@@ -243,3 +244,132 @@ async def test_provision_needs_default_mesh() -> None:
     mesh = await connected(make_sim())
     with pytest.raises(Exception, match="default mesh"):
         await provision(mesh, "191430", "3053")
+
+
+class _FakeDescriptor:
+    def __init__(self, uuid: str, handle: int) -> None:
+        self.uuid = uuid
+        self.handle = handle
+
+
+class _FakeCharacteristic:
+    def __init__(self, uuid: str, handle: int, descriptors: list[_FakeDescriptor]) -> None:
+        self.uuid = uuid
+        self.handle = handle
+        self._descriptors = {d.uuid: d for d in descriptors}
+
+    def get_descriptor(self, uuid: str) -> _FakeDescriptor | None:
+        return self._descriptors.get(uuid)
+
+
+class _FakeServices:
+    def __init__(self, char: _FakeCharacteristic) -> None:
+        self._char = char
+
+    def get_characteristic(self, uuid: str) -> _FakeCharacteristic | None:
+        return self._char if uuid == self._char.uuid else None
+
+
+async def test_bluez_fake_cccd_fails_fast() -> None:
+    class BleakClientBlueZDBus:
+        pass
+
+    sim = make_sim()
+
+    async def factory(dev: BLEDevice, cb: object) -> object:
+        client = await sim.client_factory(dev, cb)  # type: ignore[arg-type]
+        client._backend = BleakClientBlueZDBus()
+        client.services = _FakeServices(_FakeCharacteristic(CHAR_NOTIFY_UUID, 17, [_FakeDescriptor(CCCD_UUID, 19)]))
+
+        async def read_gatt_descriptor(handle: int) -> bytearray:
+            assert handle == 19
+            return bytearray(b"Status")
+
+        client.read_gatt_descriptor = read_gatt_descriptor
+        return client
+
+    mesh = IluxMesh(sim.ble_device, sim.mesh_name, client_factory=factory)  # type: ignore[arg-type]
+    with pytest.raises(ProtocolError, match="BlueZ issue #2383"):
+        await mesh.connect()
+    assert not mesh.connected
+
+
+async def test_bluez_real_cccd_allows_start_notify() -> None:
+    class BleakClientBlueZDBus:
+        pass
+
+    sim = make_sim()
+
+    async def factory(dev: BLEDevice, cb: object) -> object:
+        client = await sim.client_factory(dev, cb)  # type: ignore[arg-type]
+        client._backend = BleakClientBlueZDBus()
+        client.services = _FakeServices(_FakeCharacteristic(CHAR_NOTIFY_UUID, 17, [_FakeDescriptor(CCCD_UUID, 19)]))
+
+        async def read_gatt_descriptor(_handle: int) -> bytearray:
+            return bytearray(b"\x00\x00")
+
+        client.read_gatt_descriptor = read_gatt_descriptor
+        return client
+
+    mesh = IluxMesh(sim.ble_device, sim.mesh_name, client_factory=factory)  # type: ignore[arg-type]
+    await mesh.connect()
+    assert mesh.connected
+    await mesh.disconnect()
+
+
+async def test_esphome_missing_cccd_subscribes_directly() -> None:
+    sim = make_sim()
+    direct_calls: list[tuple[int, int]] = []
+
+    async def factory(dev: BLEDevice, cb: object) -> object:
+        client = await sim.client_factory(dev, cb)  # type: ignore[arg-type]
+
+        class _FakeApiClient:
+            async def bluetooth_gatt_start_notify(
+                self, address: int, handle: int, on_notify: object, timeout: float = 10.0
+            ) -> tuple[object, object]:
+                direct_calls.append((address, handle))
+                client._notify = lambda _s, data: on_notify(handle, data)  # type: ignore[operator]
+
+                async def stop() -> None:
+                    pass
+
+                return stop, lambda: None
+
+        class ESPHomeClient:
+            def __init__(self) -> None:
+                self._client = _FakeApiClient()
+                self._notify_cancels: dict[int, object] = {}
+                self._address_as_int = 0xA4C138000001
+
+        client._backend = ESPHomeClient()
+        client.services = _FakeServices(_FakeCharacteristic(CHAR_NOTIFY_UUID, 17, []))
+
+        async def fail_start_notify(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("start_notify should not be called when ESPHome proxy has no CCCD")
+
+        client.start_notify = fail_start_notify
+        return client
+
+    mesh = IluxMesh(sim.ble_device, sim.mesh_name, client_factory=factory)  # type: ignore[arg-type]
+    await mesh.connect()
+    assert direct_calls == [(0xA4C138000001, 17)]
+    lights = await mesh.wait_for_lights(count=2, timeout=1)
+    assert set(lights) == {0x81, 0x82}
+    await mesh.disconnect()
+
+
+async def test_refresh_and_get_details_uses_mac_hint() -> None:
+    sim = make_sim()
+    mesh = await connected(sim)
+    await mesh.refresh()
+    details = await mesh.get_details(0x81)
+    assert details.device_type == DeviceType.LIGHT_RGBWC
+    # Verify get_details included the 3-byte mac_hint from the lamp's ONLINE_STATUS report.
+    expected_hint = sim.lamps[0].status_block()[7:10]
+    detail_cmds = [
+        params for dst, op, params in sim.commands if dst == 0x81 and op == Opcode.QUERY and params[1] == 0xF1
+    ]
+    assert detail_cmds and detail_cmds[-1][2:5] == expected_hint
+    assert any(op == Opcode.DEVICE_INFO_GET for _, op, _ in sim.commands)
+    await mesh.disconnect()

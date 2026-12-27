@@ -6,7 +6,7 @@ notifications. Plug it into :class:`~iluxpy.IluxMesh` with ``client_factory``:
 
 .. code-block:: python
 
-    sim = SimulatedMesh("191430", "4155", [SimulatedLamp(0x81)])
+    sim = SimulatedMesh("191430", "3053", [SimulatedLamp(0x81)])
     mesh = IluxMesh(sim.ble_device, "191430", client_factory=sim.client_factory)
 
 How real lamps answer is inferred from the app. In particular, the simulator pushes a status
@@ -257,6 +257,8 @@ class SimulatedClient:
             elif kind == QueryType.POWER_ON_MEMORY:
                 value = 0 if lamp.power_on_memory else 1
                 self.push(lamp.address, Opcode.QUERY_RESPONSE, bytes([QueryType.POWER_ON_MEMORY, value]))
+        elif opcode == Opcode.DEVICE_INFO_GET:
+            self.push(lamp.address, Opcode.DEVICE_STATE, lamp.status_block())
         elif opcode == Opcode.BROADCAST_FIND:
             self.push(lamp.address, Opcode.ONLINE_STATUS, lamp.status_block())
         elif opcode == Opcode.DEVICE_NAME_SET:
