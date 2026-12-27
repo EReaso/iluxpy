@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Any, Protocol, TypeVar
 
 from bleak.backends.device import BLEDevice
-from bleak.exc import BleakError
+from bleak.exc import BleakCharacteristicNotFoundError, BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from . import protocol as p
@@ -259,6 +259,23 @@ class IluxMesh:
                         )
                         skip_bluez = True
                         bluez_err = err
+                        continue
+                    raise
+                except BleakCharacteristicNotFoundError as err:
+                    self._session_key = None
+                    with contextlib.suppress(Exception):
+                        if hasattr(client, "clear_cache"):
+                            await client.clear_cache()
+                    with contextlib.suppress(Exception):
+                        await client.disconnect()
+                    attempt += 1
+                    if attempt < attempts:
+                        _LOGGER.debug(
+                            "%s: missing iLUX characteristic (%s); cleared GATT cache and retrying",
+                            self.address,
+                            err,
+                        )
+                        await asyncio.sleep(0.5)
                         continue
                     raise
                 except BleakError as err:
